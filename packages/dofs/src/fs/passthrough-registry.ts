@@ -133,6 +133,20 @@ export function passthroughRoots(db: Database): readonly string[] {
   return registries.get(db)?.roots ?? [];
 }
 
+// Every registered passthrough root with the mode its source declared.
+export function listPassthroughMounts(
+  db: Database,
+): ReadonlyArray<{ root: string; mode: "read-only" | "read-write" }> {
+  const registry = registries.get(db);
+  if (registry === undefined) return [];
+  return registry.roots.map((root) => ({
+    root,
+    mode: isWritableSource(registry.sources.get(root) as PassthroughSource)
+      ? "read-write"
+      : "read-only",
+  }));
+}
+
 // Roots whose writes fail with EROFS, and roots whose writes go to the
 // source.
 export function readOnlyPassthroughRoots(db: Database): readonly string[] {

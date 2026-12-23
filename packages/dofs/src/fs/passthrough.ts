@@ -57,6 +57,7 @@ import { invalidateReadOnlyMountCache } from "./mount-guard";
 import {
   hasPassthroughMounts,
   isWritableSource,
+  type PassthroughDirent,
   type PassthroughSource,
   type PassthroughStat,
   type PassthroughTarget,
@@ -242,6 +243,76 @@ export function passthroughTarget(db: Database, path: string): PassthroughTarget
 export function passthroughRootListedBy(db: Database, path: string): string | undefined {
   if (!hasPassthroughMounts(db)) return undefined;
   return rootsBelowDirectory(db, canonicalizePath(path).path, true)[0]?.root;
+}
+
+function requirePassthroughTarget(db: Database, path: string): PassthroughTarget {
+  const target = passthroughTarget(db, path);
+  if (target === undefined) {
+    throw createWorkspaceError("ENOENT", `no such path: ${path}`, path);
+  }
+  return target;
+}
+
+// Live passthrough reads by absolute workspace path, for a container
+// that asks the durable object rather than reading a stored copy.
+// Errors keep the same codes Workspace.fs uses: ENOENT, ENOTDIR,
+// EISDIR, and a mount's own WorkspaceFsError. A path that is not
+// under a registered passthrough root is ENOENT.
+export async function servePassthroughStat(db: Database, path: string): Promise<PassthroughStat> {
+  const result = await statMount(requirePassthroughTarget(db, path), idleSignal());
+  return {
+    type: result.isDirectory ? "dir" : "file",
+    size: result.size,
+    mtime: result.mtime,
+    mode: result.mode,
+  };
+}
+
+export async function servePassthroughReaddir(
+  db: Database,
+  path: string,
+): Promise<PassthroughDirent[]> {
+  const target = requirePassthroughTarget(db, path);
+  const reply = await ask(target, "readdir", () =>
+    target.source.readdir(target.rel, { signal: idleSignal() }),
+  );
+  if (reply === null || reply === undefined) {
+    throw createWorkspaceError("ENOENT", `no such path: ${target.path}`, target.path);
+  }
+  if (!Array.isArray(reply)) throw badReply(target, "readdir", "a listing that is not an array");
+  const seen = new Set<string>();
+  const entries: PassthroughDirent[] = [];
+  for (const item of reply as unknown[]) {
+    const name = entryName(target, item, false);
+    if (seen.has(name)) throw badReply(target, "readdir", `${JSON.stringify(name)} twice`);
+    seen.add(name);
+    const checked = checkStat(target, "readdir", item, name);
+    entries.push({ name, ...checked });
+  }
+  return entries.sort((a, b) => compareBytes(a.name, b.name));
+}
+
+export async function servePassthroughReadFile(
+  db: Database,
+  path: string,
+  options: { offset?: number; length?: number } = {},
+): Promise<{ stat: PassthroughStat; bytes: Uint8Array }> {
+  const target = requirePassthroughTarget(db, path);
+  const offset = options.offset ?? 0;
+  const length = options.length;
+  validateReadWindow(path, offset, length);
+  const opened = await openMountFile(target, offset, length);
+  const bytes = await collectBytes(opened, target.path);
+  const stat = await statMount(target, idleSignal());
+  return {
+    stat: {
+      type: "file",
+      size: stat.size,
+      mtime: stat.mtime,
+      mode: stat.mode,
+    },
+    bytes,
+  };
 }
 
 // --- Entry points -------------------------------------------------
