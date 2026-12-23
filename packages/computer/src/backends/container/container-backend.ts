@@ -44,10 +44,10 @@
 // listens for and uses to drop its cached handle so the next call
 // rebuilds against a fresh session.
 
-import type { WorkspaceRPC } from "@cloudflare/computer-rpc";
+import type { HostMountRPC, WorkspaceRPC } from "@cloudflare/computer-rpc";
 import { newWebSocketRpcSession, type RpcStub } from "capnweb";
 
-import type { BackendHandle, WorkspaceBackend } from "../../backend";
+import type { BackendHandle, WorkspaceBackend, WorkspaceBackendHost } from "../../backend";
 import { startHeartbeat } from "../../heartbeat";
 import {
   WORKSPACE_EGRESS_TOKEN_HEADER,
@@ -59,6 +59,11 @@ import { WORKSPACE_ROOT } from "../../workspace-root";
 import type { IWorkspaceContainerAPI, WorkspaceRef } from "./container-host";
 import type { ContainerInstanceSize, ContainerLaunchSpec } from "./container-launch-record";
 import { probeComputerdHealth } from "./health-probe";
+import {
+  assertHostMountIgnoreDisjoint,
+  HostMountTarget,
+  readOnlyHostMountRoots,
+} from "./host-mounts";
 import {
   assertIgnoreMatches,
   checkIgnorePatterns,
@@ -282,6 +287,9 @@ export class ContainerBackend implements WorkspaceBackend {
   // Cached after the first successful connect(). Cleared on close()
   // or when the underlying WebSocket reports `close` / `error`.
   #handle: BackendHandle | undefined;
+  // Held for the life of the session so computerd can call back.
+  // Disposed with the handle.
+  #hostMount: HostMountTarget | undefined;
 
   constructor(options: ContainerBackendOptions) {
     this.id = options.id ?? "container-shell";
@@ -313,7 +321,7 @@ export class ContainerBackend implements WorkspaceBackend {
     };
   }
 
-  async connect(): Promise<BackendHandle> {
+  async connect(workspaceHost?: WorkspaceBackendHost): Promise<BackendHandle> {
     if (this.#handle) return this.#handle;
 
     const deadline = Date.now() + this.#options.connectTimeoutMs;
@@ -440,6 +448,14 @@ export class ContainerBackend implements WorkspaceBackend {
     const resolvedIgnore = await this.#resolveIgnore(host, clientSecret);
     try {
       assertIgnoreMatches(this.#options.ignore, resolvedIgnore);
+      if (workspaceHost !== undefined) {
+        assertHostMountIgnoreDisjoint(
+          readOnlyHostMountRoots(workspaceHost.db),
+          this.#options.ignore,
+          WORKSPACE_ROOT,
+        );
+        await this.#registerHostMounts(stub as unknown as WorkspaceRPC, workspaceHost);
+      }
     } catch (error) {
       // Tear the transport down rather than leaking a live socket for a
       // connection the caller is not going to get.
@@ -464,6 +480,7 @@ export class ContainerBackend implements WorkspaceBackend {
       ignore: resolvedIgnore,
       close: async () => {
         stopHeartbeat?.();
+        this.#disposeHostMount();
         // Dispose the root stub first. Per capnweb's docs, this is
         // the documented way to shut a session down — it lets the
         // RPC layer send a clean abort frame to the peer before
@@ -485,6 +502,35 @@ export class ContainerBackend implements WorkspaceBackend {
     };
     this.#handle = handle;
     return handle;
+  }
+
+  async #registerHostMounts(rpc: WorkspaceRPC, host: WorkspaceBackendHost): Promise<void> {
+    const roots = readOnlyHostMountRoots(host.db);
+    if (roots.length === 0) return;
+    const register = rpc.sync.registerHostMounts;
+    if (typeof register !== "function") return;
+    this.#disposeHostMount();
+    const target = new HostMountTarget(host.db);
+    this.#hostMount = target;
+    try {
+      await register.call(rpc.sync, { host: target as unknown as HostMountRPC, roots });
+    } catch (error) {
+      this.#disposeHostMount();
+      // An older computerd has no such method. capnweb reports that
+      // as a failed call rather than a missing function on the stub.
+      if (isMissingRpcMethod(error)) return;
+      throw error;
+    }
+  }
+
+  #disposeHostMount(): void {
+    const target = this.#hostMount;
+    this.#hostMount = undefined;
+    try {
+      target?.[Symbol.dispose]?.();
+    } catch {
+      // already disposed
+    }
   }
 
   // Routes an /api upgrade Request into the in-flight connect().
@@ -865,4 +911,9 @@ function sleep(ms: number): Promise<void> {
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+function isMissingRpcMethod(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /registerHostMounts|not a function|unknown method|no such method/i.test(message);
 }
