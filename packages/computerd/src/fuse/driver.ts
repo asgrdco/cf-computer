@@ -1,9 +1,11 @@
 import { constants as fsConstants, writeFileSync as nodeWriteFileSync } from "node:fs";
 import { posix } from "node:path";
 
+import type { HostMountRegistry } from "@cloudflare/computer-rpc/server";
 import type { WorkspaceDirentEntry } from "@cloudflare/dofs";
 import type { FUSEBackend } from "./backend.js";
 import { toBindingOps } from "./binding-ops.js";
+import { type HostPassthroughStats, withHostPassthrough } from "./host-passthrough.js";
 import type { PassthroughStatus } from "./ignore-config.js";
 import { buildFuseInitConfig, buildFuseMountOptions, passthroughRequested } from "./options.js";
 import {
@@ -169,6 +171,8 @@ export interface FuseMount {
   // Counters for the local-only layer. Present only when MOUNT_IGNORE
   // configured local-only paths on a real FUSE mount.
   getLocalPathStats?: () => PassthroughStats;
+  // Counters for durable-object passthrough mounts served on demand.
+  getHostMountStats?: () => HostPassthroughStats;
   // Only present on a kernel FUSE mount.
   getPassthroughStatus?: () => PassthroughStatus;
   // The in-process removal guard from the vendored binding, for native
@@ -1113,6 +1117,13 @@ export async function mountFuse(options: {
    * or empty leaves the op table exactly as it was.
    */
   localPaths?: LocalPassthroughOptions;
+  /**
+   * Durable-object passthrough mounts. When present, reads under
+   * registered read-only roots are served by calling back to the
+   * host. Applied before local-only paths so MOUNT_IGNORE wins on
+   * overlap.
+   */
+  hostMounts?: HostMountRegistry;
 }): Promise<FuseMount> {
   // oxlint-disable-next-line typescript/no-explicit-any -- the vendored binding is CJS
   const fuseModule: any = await import("fuse-napi");
@@ -1155,14 +1166,22 @@ export async function mountFuse(options: {
   // Local-only paths are routed before tracing, so the trace counts a
   // passthrough op once, at the layer that actually served it, rather
   // than attributing it to the VFS driver that never saw it.
+  const hostPaths =
+    options.hostMounts === undefined
+      ? undefined
+      : withHostPassthrough(baseOps, {
+          registry: options.hostMounts,
+          mountPoint: options.mountPoint,
+        });
+  const afterHost = hostPaths === undefined ? baseOps : hostPaths.ops;
   const localPaths =
     options.localPaths === undefined
       ? undefined
-      : withLocalPassthrough(baseOps, {
+      : withLocalPassthrough(afterHost, {
           ...options.localPaths,
           ...(wantPassthrough ? { passthrough: registrar } : {}),
         });
-  const routedOps = localPaths === undefined ? baseOps : localPaths.ops;
+  const routedOps = localPaths === undefined ? afterHost : localPaths.ops;
   const fuseOps = toBindingOps(routedOps);
   const ops = tracer === undefined ? fuseOps : wrapFuseOpsWithTracer(fuseOps, tracer);
   const mountOptions = buildFuseMountOptions(process.env);
@@ -1245,6 +1264,7 @@ export async function mountFuse(options: {
     },
     getBufferStats: routedOps.getBufferStats,
     ...(localPaths === undefined ? {} : { getLocalPathStats: localPaths.stats }),
+    ...(hostPaths === undefined ? {} : { getHostMountStats: hostPaths.stats }),
     ...(Fuse.removalGuard === undefined ? {} : { removalGuard: Fuse.removalGuard }),
     getPassthroughStatus: () => {
       const stats = localPaths?.stats();

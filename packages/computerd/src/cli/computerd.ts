@@ -9,7 +9,11 @@ import { isAbsolute } from "node:path";
 import type { ExecEvent as RpcExecEvent } from "@cloudflare/computer-rpc";
 import { isStubTrackingEnabled, stubSnapshot } from "@cloudflare/computer-rpc/debug";
 import type { RunnerLike } from "@cloudflare/computer-rpc/server";
-import { acceptWebSocketSession, createWorkspaceServer } from "@cloudflare/computer-rpc/server";
+import {
+  acceptWebSocketSession,
+  createWorkspaceServer,
+  HostMountRegistry,
+} from "@cloudflare/computer-rpc/server";
 import type { Database } from "@cloudflare/dofs";
 import { WebSocket, WebSocketServer } from "ws";
 import { Runner } from "../exec/index";
@@ -201,6 +205,11 @@ interface ComputerdInfo {
   port: number;
   store: ResolvedStore;
   ignore: MountIgnoreInfo;
+  hostMounts: {
+    readonly roots: ReadonlyArray<{ root: string; mode: "read-only" | "read-write" }>;
+    readonly served: boolean;
+    readonly reason?: string;
+  };
 }
 
 // Snapshot DOFS table sizes and process memory so an external caller
@@ -249,6 +258,7 @@ function createHTTPServer(
   getStats?: () => Record<string, unknown>,
   checkpoint?: () => { walFrames: number; sizeBytes: number; durationMs: number },
   nativeRoots?: Pick<NativeRoots, "detach">,
+  hostMounts?: HostMountRegistry,
 ): HTTPHandle {
   // Holds the current outbound capnweb session opened via /connect.
   // Re-POSTing /connect (e.g. after a DO hibernate + new incarnation)
@@ -293,7 +303,7 @@ function createHTTPServer(
         });
         return;
       }
-      void handleConnect(request, response, rpc, upstreamSlot, secret);
+      void handleConnect(request, response, rpc, upstreamSlot, secret, hostMounts);
       return;
     }
 
@@ -447,6 +457,7 @@ function createHTTPServer(
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
   wss.on("connection", (ws) => {
     acceptWebSocketSession(ws, rpc);
+    ws.once("close", () => hostMounts?.reset());
   });
   server.on("upgrade", (request, socket, head) => {
     if (!isAuthorized(request, secret)) {
@@ -548,6 +559,7 @@ async function handleConnect(
   rpc: ReturnType<typeof createWorkspaceServer>,
   upstreamSlot: { ws: WebSocket | undefined },
   secret: string | undefined,
+  hostMounts?: HostMountRegistry,
 ): Promise<void> {
   let body: ConnectBody;
   try {
@@ -628,6 +640,7 @@ async function handleConnect(
     // Drop the slot only if we're still the current ws — a
     // subsequent /connect may have already installed a new one.
     if (upstreamSlot.ws === ws) upstreamSlot.ws = undefined;
+    hostMounts?.reset();
   });
   ws.once("error", (err) => {
     console.error(`/connect: WebSocket error against ${wsUrl}:`, err.message);
@@ -774,11 +787,40 @@ async function main(): Promise<void> {
     close: closeStore,
   } = await createNodeVirtualFileSystem({ store });
   let fuse: FuseMount | undefined;
+  const hostMounts = new HostMountRegistry();
+  let shimHostMountsWarned = false;
+  hostMounts.subscribe((snapshot) => {
+    if (backend.kind !== "shim" || snapshot.roots.length === 0 || shimHostMountsWarned) return;
+    shimHostMountsWarned = true;
+    console.warn(
+      "computerd: read-only passthrough mounts are registered, but the userspace " +
+        "shim cannot serve them. Commands that read those paths will not see the " +
+        "mount's files. Run with real FUSE to serve them on demand.",
+    );
+  });
   const info: ComputerdInfo = {
     backend,
     mountPoint,
     port,
     store,
+    get hostMounts() {
+      const snapshot = hostMounts.snapshot();
+      if (backend.kind === "shim") {
+        return {
+          roots: snapshot.roots,
+          served: false,
+          reason: "the userspace shim does not serve durable-object passthrough mounts",
+        };
+      }
+      if (backend.kind === "none") {
+        return {
+          roots: snapshot.roots,
+          served: false,
+          reason: "no filesystem is mounted (FUSE_MOUNT=none)",
+        };
+      }
+      return { roots: snapshot.roots, served: snapshot.roots.length > 0 };
+    },
     // A getter, so each request reports live passthrough state.
     get ignore() {
       const passthrough = fuse?.getPassthroughStatus?.();
@@ -843,6 +885,7 @@ async function main(): Promise<void> {
         backend,
         mountPoint,
         vfs,
+        hostMounts,
         ...(ignoreConfig.enabled
           ? {
               localPaths: {
@@ -922,6 +965,7 @@ async function main(): Promise<void> {
     dispose: runner.dispose.bind(runner),
   };
   const rpc = createWorkspaceServer(db, rpcRunner, {
+    hostMounts,
     // Push handler awaits the shim flush before returning, so any
     // exec()/read against the host fs after a push sees the new
     // files. Real FUSE doesn't need this — the kernel-FUSE driver
@@ -957,12 +1001,14 @@ async function main(): Promise<void> {
                 ...(nativeRoots === undefined ? {} : { nativeRoots: nativeRoots.stats() }),
               },
             }),
+        ...(fuse?.getHostMountStats === undefined ? {} : { hostMounts: fuse.getHostMountStats() }),
         store_size_bytes: sizeBytes,
         store_freelist_count: freelistCount,
       };
     },
     checkpointStore,
     nativeRoots,
+    hostMounts,
   );
 
   let shuttingDown = false;

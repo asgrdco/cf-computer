@@ -27,6 +27,12 @@ export type {
 export { createNativeRoots } from "./native-roots.js";
 export type { LocalPassthrough, LocalPassthroughOptions, PassthroughStats } from "./passthrough.js";
 export { withLocalPassthrough } from "./passthrough.js";
+export type {
+  HostPassthrough,
+  HostPassthroughOptions,
+  HostPassthroughStats,
+} from "./host-passthrough.js";
+export { withHostPassthrough } from "./host-passthrough.js";
 export type { ResolvedStore, StoreMode } from "./store.js";
 export { parseStoreMode, resolveStore } from "./store.js";
 export type { CreateNodeVFSOptions, NodeVFSHandle, NodeVirtualFileSystem } from "./vfs.js";
