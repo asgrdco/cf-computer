@@ -195,9 +195,23 @@ mount, eager or passthrough.
   no read, walk or link reaches them. They are not deleted: a push to
   a container backend still carries any it hasn't, and a container
   that has them keeps them.
-- **Not synced.** Nothing under the root is pushed to a container
-  backend; only commands that read through `Workspace.fs`, such as the
-  codemode and worker-shell backends, see the mount's files.
+- **Container reads.** Nothing under the root is pushed to a
+  container backend or copied into durable-object SQLite. When a
+  `ContainerBackend` session opens, and again after a reconnect, the
+  durable object registers a host callback and the read-only
+  passthrough roots with `computerd`. Commands in the container then
+  `stat`, list and read those paths on demand over the same Cap'n Web
+  session. Bindings and credentials stay inside the durable object.
+  Writes under a read-only root fail with `EROFS`. A `computerd` that
+  predates the optional `registerHostMounts` method is left alone, and
+  those paths stay invisible in the container. The userspace FUSE
+  shim does not serve the roots. `MOUNT_IGNORE` wins for any path it
+  matches; a root that is itself ignored is refused at connect time.
+  Read-write passthrough mounts are still not served in the
+  container.
+- **Symbolic links.** Passthrough mounts still report only files and
+  directories. Optional `readlink` on the host callback is reserved
+  for a later change that adds `"symlink"` to `PassthroughStat.type`.
 - **Git.** git reads a worktree through the filesystem, so `git add` in
   a worktree that contains a root copies the mount's files into git
   objects, which are stored.
