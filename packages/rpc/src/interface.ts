@@ -137,6 +137,46 @@ export interface SyncRPC {
   // bytes the container reported missing (via hasObjects) during a
   // push. Pushed objects are addressable immediately by hash.
   pushObjects(objects: ReadableStream<{ hash: Uint8Array; bytes: Uint8Array }>): Promise<void>;
+
+  // DO → container. Register a host callback that serves live reads
+  // under passthrough mount roots, plus the roots themselves and
+  // their modes. Optional: a peer built before host mounts omits
+  // this, and the caller skips registration when it finds the method
+  // absent. That is what lets the two sides be deployed in either
+  // order. A later call replaces the previous registration. Passing
+  // an empty `roots` list clears it.
+  registerHostMounts?(input: { host: HostMountRPC; roots: HostMountRoot[] }): Promise<void>;
+}
+
+// Host-side callback the container uses to read a passthrough mount
+// without copying its bytes into the container store. Paths are
+// absolute workspace paths. `null` means the path does not exist.
+// A thrown error with a filesystem `code` (`ENOENT`, `ENOTDIR`,
+// `EISDIR`, …) keeps that code.
+export interface HostMountRPC {
+  stat(path: string): Promise<HostMountStat | null>;
+  readdir(path: string): Promise<HostMountDirent[] | null>;
+  readFile(
+    path: string,
+    options?: { offset?: number; length?: number },
+  ): Promise<{ stat: HostMountStat; bytes: Uint8Array } | null>;
+  readlink?(path: string): Promise<string | null>;
+}
+
+export interface HostMountStat {
+  type: "file" | "dir";
+  size: number;
+  mtime: number;
+  mode: number;
+}
+
+export interface HostMountDirent extends HostMountStat {
+  name: string;
+}
+
+export interface HostMountRoot {
+  root: string;
+  mode: "read-only" | "read-write";
 }
 
 // Process supervision surface. Lives alongside SyncRPC. computerd's
