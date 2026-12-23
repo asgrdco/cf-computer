@@ -19,6 +19,10 @@
 
 export type {
   ExecEvent,
+  HostMountDirent,
+  HostMountRoot,
+  HostMountRPC,
+  HostMountStat,
   ShellRPC,
   SyncRPC,
   WireError,

@@ -1,12 +1,24 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { createWorkspaceClient } from "@cloudflare/computer-rpc/client";
 import { expect, onTestFinished, test } from "vitest";
+
+// The workspace client serializes stubs with the copy of capnweb that
+// @cloudflare/computer-rpc depends on. A second copy would make
+// `new RpcTarget()` fail to serialize.
+const rpcRequire = createRequire(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../rpc/package.json"),
+);
+const { RpcTarget } = (await import(
+  pathToFileURL(path.join(path.dirname(rpcRequire.resolve("capnweb")), "index.js")).href
+)) as typeof import("capnweb");
 
 import { resolveFuseBackend } from "../fuse/index";
 
@@ -128,11 +140,68 @@ test("computerd exposes file IO through real FUSE when FUSE_MOUNT=fuse", async (
         },
       },
     },
+    hostMounts: { roots: [], served: false },
   });
 
   await fs.mkdir(path.join(mountPoint, "dir"));
   await fs.writeFile(path.join(mountPoint, "dir", "hello.txt"), "hello fuse");
   expect(await fs.readFile(path.join(mountPoint, "dir", "hello.txt"), "utf8")).toBe("hello fuse");
+});
+
+test("serves a registered read-only host mount through real FUSE", async (ctx) => {
+  const backend = await resolveFuseBackend("auto");
+  if (backend.kind !== "fuse") {
+    ctx.skip(`requires real FUSE; auto resolved to ${backend.kind}`);
+    return;
+  }
+
+  const port = await getAvailablePort();
+  const mountPoint = await fs.mkdtemp(path.join(os.tmpdir(), "computerd-host-mount-"));
+  await startComputerd({ port, mountPoint, env: { FUSE_MOUNT: "fuse" } });
+
+  class Host extends RpcTarget {
+    async stat(path: string) {
+      if (path === `${mountPoint}/skills`)
+        return { type: "dir" as const, size: 0, mtime: 1, mode: 0o755 };
+      if (path === `${mountPoint}/skills/hello.txt`) {
+        return { type: "file" as const, size: 11, mtime: 1, mode: 0o644 };
+      }
+      return null;
+    }
+    async readdir(path: string) {
+      if (path !== `${mountPoint}/skills`) return null;
+      return [{ name: "hello.txt", type: "file" as const, size: 11, mtime: 1, mode: 0o644 }];
+    }
+    async readFile(path: string, options?: { offset?: number; length?: number }) {
+      if (path !== `${mountPoint}/skills/hello.txt`) return null;
+      const bytes = new TextEncoder().encode("hello fuse\n");
+      const start = options?.offset ?? 0;
+      const end = options?.length === undefined ? bytes.byteLength : start + options.length;
+      return {
+        stat: { type: "file" as const, size: bytes.byteLength, mtime: 1, mode: 0o644 },
+        bytes: bytes.subarray(start, end),
+      };
+    }
+  }
+
+  const client = createWorkspaceClient({ url: `ws://127.0.0.1:${port}/api` });
+  onTestFinished(() => client.close());
+  await client.sync.registerHostMounts?.({
+    host: new Host(),
+    roots: [{ root: `${mountPoint}/skills`, mode: "read-only" }],
+  });
+
+  const info = JSON.parse((await request(`http://127.0.0.1:${port}/__computerd/info`)).body);
+  expect(info.hostMounts.roots).toEqual([{ root: `${mountPoint}/skills`, mode: "read-only" }]);
+  expect(await fs.readFile(path.join(mountPoint, "skills", "hello.txt"), "utf8")).toBe(
+    "hello fuse\n",
+  );
+  expect(await fs.readdir(path.join(mountPoint, "skills"))).toEqual(["hello.txt"]);
+  await expect(
+    fs.writeFile(path.join(mountPoint, "skills", "nope.txt"), "x"),
+  ).rejects.toMatchObject({
+    code: "EROFS",
+  });
 });
 
 test("MOUNT_IGNORE keeps matching paths on local disk and out of the VFS", async (ctx) => {

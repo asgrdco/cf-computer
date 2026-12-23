@@ -26,7 +26,15 @@ import {
 import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 
 import { trackStub, untrackStub } from "./debug";
-import type { ExecEvent, ShellRPC, SyncRPC, WorkspaceRPC } from "./interface";
+import { HostMountRegistry } from "./host-mounts";
+import type {
+  ExecEvent,
+  HostMountRoot,
+  HostMountRPC,
+  ShellRPC,
+  SyncRPC,
+  WorkspaceRPC,
+} from "./interface";
 
 // Subset of computerd's Runner that the shell server needs. Defining
 // the shape here (instead of importing the concrete class) keeps
@@ -86,15 +94,25 @@ export interface ServerOptions {
    * must not fail the fetch.
    */
   beforeFetch?: () => void | Promise<void>;
+  /**
+   * Where `registerHostMounts` stores the durable object's passthrough
+   * callback. computerd passes one registry for the process so the
+   * FUSE layer can read it. Omitted, the server keeps a private
+   * registry that nothing else observes.
+   */
+  hostMounts?: HostMountRegistry;
 }
 
 class SyncRPCServer extends RpcTarget implements SyncRPC {
+  readonly #hostMounts: HostMountRegistry;
+
   constructor(
     private readonly db: Database,
     private readonly options: Required<Pick<ServerOptions, "ignore">> &
-      Pick<ServerOptions, "afterApply" | "beforeFetch">,
+      Pick<ServerOptions, "afterApply" | "beforeFetch" | "hostMounts">,
   ) {
     super();
+    this.#hostMounts = options.hostMounts ?? new HostMountRegistry();
     trackStub(this);
   }
 
@@ -370,6 +388,18 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
       reader.releaseLock();
     }
   }
+
+  async registerHostMounts(input: { host: HostMountRPC; roots: HostMountRoot[] }): Promise<void> {
+    const roots = Array.isArray(input?.roots) ? input.roots : [];
+    if (roots.length === 0) {
+      this.#hostMounts.reset();
+      return;
+    }
+    if (input.host === undefined || input.host === null) {
+      throw new Error("registerHostMounts requires a host callback");
+    }
+    this.#hostMounts.register(input.host, roots);
+  }
 }
 class ShellRPCServer extends RpcTarget implements ShellRPC {
   constructor(private readonly runner: RunnerLike) {
@@ -458,8 +488,12 @@ export function createSyncServer(db: Database, options: ServerOptions = {}): Syn
     ignore: options.ignore ?? [],
     afterApply: options.afterApply,
     beforeFetch: options.beforeFetch,
+    hostMounts: options.hostMounts,
   });
 }
+
+export { HostMountRegistry } from "./host-mounts";
+export type { HostMountSnapshot } from "./host-mounts";
 
 // Construct a ShellRPC bound to a Runner. computerd holds the only
 // Runner today; tests can pass a fake that implements RunnerLike.

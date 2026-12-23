@@ -27,7 +27,9 @@ import type { WorkspaceRPC } from "@cloudflare/computer-rpc";
 // construction time. `connect(host)` is how the Workspace hands
 // over the storage-layer handles once they exist. Shell and
 // container backends ignore the bag (they reach the host through
-// their own transport); the in-process module backend uses it.
+// their own transport, except the container backend, which reads
+// passthrough mount roots from `db` to register on-demand reads);
+// the in-process module backend uses the rest of the bag.
 export interface WorkspaceBackendHost {
   readonly db: import("@cloudflare/dofs").Database;
   readonly fs: import("@cloudflare/dofs").WorkspaceFilesystem;

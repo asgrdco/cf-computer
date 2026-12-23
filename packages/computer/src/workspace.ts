@@ -27,6 +27,7 @@ import {
   failOperation,
   initializeSchema,
   readOperation,
+  listPassthroughMounts,
   registerPassthroughMounts,
   SQLiteWorkspaceProvider,
   WorkspaceFilesystem,
@@ -348,6 +349,13 @@ export class Workspace {
   // as a defensive copy so callers can't mutate the internal map.
   mounts(): Map<string, Mount> {
     return new Map(this.#mounts);
+  }
+
+  // Passthrough roots registered on this workspace, with the mode
+  // each mount declared. The container backend reads this (through
+  // the host `db`) when it registers on-demand reads with computerd.
+  passthroughMounts(): ReadonlyArray<{ root: string; mode: "read-only" | "read-write" }> {
+    return listPassthroughMounts(this.#db);
   }
 
   // Local store. Exposed for tests / diagnostics and for the

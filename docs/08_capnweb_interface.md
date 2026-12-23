@@ -123,12 +123,33 @@ interface SyncRPC {
   pushObjects(
     objects: ReadableStream<{ hash: Uint8Array; bytes: Uint8Array }>
   ): Promise<void>;
+
+  // DO → container. Optional. Registers a host callback that
+  // serves live reads under passthrough mount roots. A peer
+  // built before host mounts omits this method.
+  registerHostMounts?(input: {
+    host: HostMountRPC;
+    roots: { root: string; mode: "read-only" | "read-write" }[];
+  }): Promise<void>;
+}
+
+interface HostMountRPC {
+  stat(path: string): Promise<HostMountStat | null>;
+  readdir(path: string): Promise<HostMountDirent[] | null>;
+  readFile(
+    path: string,
+    options?: { offset?: number; length?: number }
+  ): Promise<{ stat: HostMountStat; bytes: Uint8Array } | null>;
+  readlink?(path: string): Promise<string | null>;
 }
 ```
 
 The durable object and `computerd` are deployed as a matched pair. This
 interface has no version negotiation, so request and response shape
-changes are hard wire breaks and require lockstep rollout.
+changes are hard wire breaks and require lockstep rollout. Optional
+methods, such as the pack transport and `registerHostMounts`, are the
+exception: a caller that finds the method absent skips it, so the two
+sides can be deployed in either order.
 
 `ChangeEntry` is defined in `packages/dofs/src/sync/changes.ts`. Schema
 column references match [03. Filesystem Schema](./03_filesystem_schema.md).

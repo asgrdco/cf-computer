@@ -24,7 +24,18 @@ export {
 } from "./fs/mount-guard";
 // Passthrough mounts: subtrees served live by an object registered in
 // memory per Database, never stored. See fs/passthrough.ts.
-export { PASSTHROUGH_WALK_LIMIT, registerPassthroughMounts } from "./fs/passthrough";
+export {
+  PASSTHROUGH_WALK_LIMIT,
+  registerPassthroughMounts,
+  servePassthroughReaddir,
+  servePassthroughReadFile,
+  servePassthroughStat,
+} from "./fs/passthrough";
+export {
+  listPassthroughMounts,
+  passthroughRoots,
+  readOnlyPassthroughRoots,
+} from "./fs/passthrough-registry";
 export type {
   PassthroughDirent,
   PassthroughReadResult,
